@@ -2,7 +2,7 @@ import { assertEquals, assert } from "jsr:@std/assert@1"
 import { actionAllowed, driveBlock, HEIGHT_RANGE, INITIAL_POLICY_STATE, modeName, PolicyControl, timingWarnings, type PolicyState, type PolicyStatus, type SimulationTiming } from "../src/core/policyControl.ts"
 
 const status: PolicyStatus = { active: true, control_state: "unarmed", arm_pending: false, dry_run: true, fault_reason: null, feedback_received: true, simulation: false, feedback_age_ms: 3, imu_age_ms: 4, feedback_timeout_ms: 200, reference_source: "planner" }
-const ready: PolicyState = { ...INITIAL_POLICY_STATE, required: true, stale: false, status, target: { run: "r1", policy: "g1sonicpolicymodule", movement: "movementmanager", hardware: "g1wholebodyconnection" } }
+const ready: PolicyState = { ...INITIAL_POLICY_STATE, required: true, stale: false, status, target: { run: "r1", policy: "g1soniccoordinator", movement: "movementmanager", hardware: "g1wholebodyconnection" } }
 
 Deno.test("activation needs fresh feedback; damping remains available with stale state and pending activation", () => {
     assert(actionAllowed(ready, "activate"))
@@ -77,12 +77,20 @@ async function withBackend(test: (control: PolicyControl, server: {
         const path = new URL(String(input)).pathname
         if (path.endsWith("/active")) return Response.json({ running: true, runId: server.run })
         if (path.endsWith("/modules")) return Response.json({ modules: [
-            { id: "policy", class: "G1SonicPolicyModule", namespace: null, rpcs: methods.map((name) => ({ name })) },
+            { id: "policy", class: "G1SonicCoordinator", namespace: null, rpcs: ["task_invoke", "describe_task", "set_estop"].map((name) => ({ name })) },
             { id: "movement", class: "MovementManager", namespace: null, rpcs: [] },
             { id: "sim", class: "MujocoSimModule", namespace: null, rpcs: [{ name: "timing" }] },
         ] })
-        const [, module, method] = path.match(/\/modules\/([^/]+)\/rpcs\/(.+)$/)!
-        const call = { module, method, body: JSON.parse(String(init?.body)) }
+        const [, module, wireMethod] = path.match(/\/modules\/([^/]+)\/rpcs\/(.+)$/)!
+        const wireBody = JSON.parse(String(init?.body))
+        if (module === "policy") {
+            assert(["task_invoke", "describe_task", "set_estop"].includes(wireMethod))
+            if (wireMethod !== "set_estop") assertEquals(wireBody.kwargs.task_name, "sonic")
+        }
+        if (wireMethod === "describe_task") return Response.json({ ok: true, result: { commands: Object.fromEntries(methods.map((name) => [name, {}])) } })
+        const method = wireMethod === "task_invoke" ? wireBody.kwargs.method : wireMethod
+        const body = wireMethod === "task_invoke" ? { ...wireBody, kwargs: wireBody.kwargs.kwargs } : wireBody
+        const call = { module, method, body }
         server.calls.push(call)
         const intercepted = server.intercept(call)
         if (intercepted) return await intercepted
@@ -105,12 +113,12 @@ async function withBackend(test: (control: PolicyControl, server: {
 
 const mutations = (calls: Call[]) => calls.filter((call) => !["status", "timing", "list_locomotion_modes", "list_motion_clips"].includes(call.method))
 
-Deno.test("hardware damping bypasses navigation, stale telemetry and pending activation", async () => {
+Deno.test("coordinator damping bypasses navigation, stale telemetry and pending activation", async () => {
     await withBackend(async (control, server) => {
         control.state.set({ ...ready, stale: true, pending: "activate" })
         await control.act("damping-stop")
         assertEquals(mutations(server.calls), [{
-            module: "g1wholebodyconnection", method: "set_estop", body: { run_id: "r1", kwargs: { estopped: true } },
+            module: ready.target!.policy, method: "set_estop", body: { run_id: "r1", kwargs: { estopped: true } },
         }])
     })
 })
@@ -118,10 +126,10 @@ Deno.test("hardware damping bypasses navigation, stale telemetry and pending act
 Deno.test("a rejected damping stop is reported and never silently retried", async () => {
     await withBackend(async (control, server) => {
         await control.refresh()
-        server.intercept = ({ method }) => method === "halt_robot" ? Response.json({ error: "run changed" }, { status: 409 }) : undefined
+        server.intercept = ({ method }) => method === "set_estop" ? Response.json({ error: "run changed" }, { status: 409 }) : undefined
         await control.act("damping-stop")
         assert(control.state.get().error?.includes("run changed"))
-        assertEquals(mutations(server.calls).map((call) => call.method), ["halt_robot"])
+        assertEquals(mutations(server.calls).map((call) => call.method), ["set_estop"])
     })
 })
 
@@ -228,7 +236,7 @@ Deno.test("damping stop preempts a clip request waiting on navigation; RPC failu
         await control.act("damping-stop")
         release(Response.json({ ok: true, result: true }))
         await playing
-        assertEquals(mutations(server.calls).map((call) => call.method), ["stop_motion", "halt_robot"])
+        assertEquals(mutations(server.calls).map((call) => call.method), ["stop_motion", "set_estop"])
         assertEquals(control.state.get().pending, null)
         server.intercept = ({ method }) => method === "play_motion_clip" ? Response.json({ ok: false, error: "missing joint_pos.csv" }) : undefined
         await control.act({ action: "clip", name: "wave" })
@@ -249,18 +257,18 @@ Deno.test("WebXR blueprint discovered by module; activation uses run-guarded RPC
         const path = new URL(String(input)).pathname
         if (path.endsWith("/active")) return Promise.resolve(Response.json({ running: true, runId: "r1", blueprint: "unitree-g1-sonic-webxr-teleop" }))
         if (path.endsWith("/modules")) return Promise.resolve(Response.json({ modules: [
-            { id: "g1sonicpolicymodule", class: "G1SonicPolicyModule", namespace: null, rpcs: [{ name: "activate" }] },
+            { id: "g1soniccoordinator", class: "G1SonicCoordinator", namespace: null, rpcs: [{ name: "task_invoke" }] },
             { id: "movementmanager", class: "MovementManager", namespace: null, rpcs: [] },
         ] }))
         const body = JSON.parse(String(init?.body))
         calls.push({ path, body })
-        return Promise.resolve(Response.json({ ok: true, result: path.endsWith("/status") ? status : true }))
+        return Promise.resolve(Response.json({ ok: true, result: body.kwargs?.method === "status" ? status : path.endsWith("/describe_task") ? { commands: {} } : true }))
     }) as typeof fetch
     try {
         await policy.refresh()
         assertEquals(policy.state.get().target?.run, "r1")
         await policy.act("activate")
-        assertEquals(calls.filter((call) => !call.path.endsWith("/status")).map((call) => call.path.split("/rpcs/")[1]), ["stop_motion", "activate"])
+        assertEquals(calls.filter((call) => !call.path.endsWith("/describe_task") && (call.body.kwargs as Record<string, unknown>).method !== "status").map((call) => call.path.endsWith("/task_invoke") ? (call.body.kwargs as Record<string, unknown>).method : call.path.split("/rpcs/")[1]), ["stop_motion", "activate"])
         assert(calls.every((call) => call.body.run_id === "r1"))
         assert(cleared > 0)
         globalThis.fetch = (() => Promise.resolve(Response.json({ error: "run changed" }, { status: 409 }))) as typeof fetch

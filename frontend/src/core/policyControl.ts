@@ -176,6 +176,10 @@ export class PolicyControl {
         return reply.result
     }
 
+    async #taskRpc(target: PolicyTarget, method: string, kwargs = {}) {
+        return await this.#rpc(target, target.policy, "task_invoke", { task_name: "sonic", method, kwargs })
+    }
+
     async refresh() {
         if (this.state.get().pending || this.#closed || this.#refreshing) return
         this.#refreshing = true
@@ -183,7 +187,7 @@ export class PolicyControl {
         try {
             const active = await this.#request("active")
             const modules: Instance[] = active.running ? (await this.#request("active/modules")).modules : []
-            const policies = modules.filter((module) => module.class.startsWith("G1Sonic") && module.rpcs.some((rpc) => rpc.name === "activate"))
+            const policies = modules.filter((module) => module.class === "G1SonicCoordinator" && module.rpcs.some((rpc) => rpc.name === "task_invoke"))
             if (this.#sequence !== sequence || this.#closed) return
             if (!policies.length) {
                 if (this.state.get().required) this.clearInput()
@@ -204,7 +208,7 @@ export class PolicyControl {
             }
             const target = { run: active.runId, policy: policy.id, movement: sibling("MovementManager"), hardware: sibling("G1WholeBodyConnection") }
             if (!target.run) throw new Error("No active run ID")
-            const status: PolicyStatus = await this.#rpc(target, target.policy, "status")
+            const status: PolicyStatus = await this.#taskRpc(target, "status")
             if (this.#sequence !== sequence || this.#closed) return
             const changed = this.state.get().target?.run !== target.run || this.state.get().target?.policy !== target.policy
             if (changed) this.clearInput()
@@ -227,11 +231,12 @@ export class PolicyControl {
             }
             if (!this.state.get().options) {
                 try {
-                    const has = (method: string) => policy.rpcs.some((rpc) => rpc.name === method)
+                    const contract = await this.#rpc(target, target.policy, "describe_task", { task_name: "sonic" })
+                    const has = (method: string) => Object.hasOwn(contract?.commands ?? {}, method)
                     const modes = has("list_locomotion_modes") && has("set_locomotion_mode")
-                        ? await this.#rpc(target, target.policy, "list_locomotion_modes") : {}
+                        ? await this.#taskRpc(target, "list_locomotion_modes") : {}
                     const clips = has("list_motion_clips") && has("play_motion_clip")
-                        ? await this.#rpc(target, target.policy, "list_motion_clips") : []
+                        ? await this.#taskRpc(target, "list_motion_clips") : []
                     if (this.#sequence !== sequence || this.#closed) return
                     this.state.update({ options: { modes, clips, height: has("set_base_height") }, optionsError: null })
                 } catch (error) {
@@ -284,12 +289,11 @@ export class PolicyControl {
         this.state.update({ pending: action, error: null, notice: null })
         try {
             if (action === "damping-stop") {
-                if (target.hardware) await this.#rpc(target, target.hardware, "set_estop", { estopped: true })
-                else await this.#rpc(target, target.policy, "halt_robot")
+                await this.#rpc(target, target.policy, "set_estop", { estopped: true })
             } else {
                 if (target.movement) await this.#rpc(target, target.movement, "stop_motion")
                 if (this.#sequence !== sequence || this.#closed) return
-                await this.#rpc(target, target.policy, method, kwargs)
+                await this.#taskRpc(target, method, kwargs)
             }
             if (sequence === this.#sequence && !this.#closed) {
                 this.state.update({ pending: null, stale: true, notice })
